@@ -1,0 +1,15 @@
+# Downloaded programs, your data and everything generated at runtime
+/bin/
+/data/
+/etc/
+/logs/
+/tmp/
+/cache/
+/backups/
+
+# Your settings
+/config.local.psd1
+
+# Your projects - only the welcome page belongs to the repository
+/www/*
+!/www/index.php
