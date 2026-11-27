@@ -454,17 +454,19 @@ function Write-Configs {
     # every such connection two seconds, so bind both loopback addresses.
     $httpPort = $Cfg.Ports.Http
     if ($Cfg.Lan) {
-        $listen = "Listen $httpPort"
+        $listenOn = @('')
         $bind = '*'
     }
     else {
-        $listen = "Listen 127.0.0.1:$httpPort"
+        $listenOn = @('127.0.0.1:')
         $bind = '127.0.0.1'
         if (Test-Ipv6Loopback) {
-            $listen += "`nListen [::1]:$httpPort"
+            $listenOn += '[::1]:'
             $bind += ',::1'
         }
     }
+    $listen = @($listenOn | ForEach-Object { "Listen $_$httpPort" }) -join "`n"
+    $listenHttps = @($listenOn | ForEach-Object { "Listen $_$($Cfg.Ports.Https) https" }) -join "`n    "
 
     $vars = @{
         APACHE_DIR   = Slash (Join-Path $Dir.bin 'apache')
@@ -478,6 +480,9 @@ function Write-Configs {
         LISTEN       = $listen
         BIND         = $bind
         HTTP_PORT    = $httpPort
+        LISTEN_HTTPS = $listenHttps
+        HTTPS_PORT   = $Cfg.Ports.Https
+        SSL_DIR      = Slash $Ssl.Dir
         DB_PORT      = $Cfg.Ports.MariaDb
         SMTP_PORT    = $Cfg.Ports.Smtp
         MAIL_UI_PORT = $Cfg.Ports.MailUi
@@ -518,14 +523,16 @@ function Write-Configs {
         $vars.MODULES = @($Cfg.ApacheModules | ForEach-Object { "LoadModule ${_}_module modules/mod_$_.so" }) -join "`n"
 
         # phpMyAdmin: its config file lives in its own folder, so write it there.
-        $vars.DEFINES = ''
+        $defines = @()
         $pmaDir = Join-Path $Dir.bin 'phpmyadmin'
         $vars.PMA_DIR = Slash $pmaDir
         if ($Cfg.PhpMyAdmin -and (Get-InstalledVersion 'phpmyadmin')) {
-            $vars.DEFINES = 'Define PHPMYADMIN'
+            $defines += 'Define PHPMYADMIN'
             New-Item -ItemType Directory -Force (Join-Path $Dir.tmp 'phpmyadmin') | Out-Null
             Write-Text (Join-Path $pmaDir 'config.inc.php') (Expand-Template 'phpmyadmin.config.inc.php' $vars)
         }
+        if (Test-Https) { $defines += 'Define HTTPS' }
+        $vars.DEFINES = $defines -join "`n"
         Write-Text (Join-Path $Dir.etc 'httpd.conf') (Expand-Template 'httpd.conf' $vars)
     }
 }
@@ -898,6 +905,10 @@ function Start-One($svc) {
 
     Assert-PortFree $ServiceDefs[$svc].Port
     if ($svc -eq 'mailpit') { Assert-PortFree $Cfg.Ports.MailUi }
+    if ($svc -eq 'apache' -and (Test-Https)) {
+        Assert-PortFree $Cfg.Ports.Https
+        if (Update-SslCertificate $false) { Step 'https: new certificate - names, addresses or expiry changed' }
+    }
     Show-Progress $svc 'starting'
 
     switch ($svc) {

@@ -21,6 +21,7 @@
 
     Ports = @{
         Http    = 80       # http://localhost
+        Https   = 443      # https://localhost - only used after "dp ssl"
         MariaDb = 3306
         Smtp    = 1025     # PHP mail() is delivered here
         MailUi  = 8025     # Mailpit inbox: http://localhost:8025
