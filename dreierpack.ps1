@@ -534,12 +534,21 @@ function Start-Hidden($exe, $arguments) {
     Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $Root -WindowStyle Hidden
 }
 
+function Set-PhpOpenSslConf {
+    # PHP creates keys (openssl_pkey_new, VAPID keys for web push) only when it
+    # finds an openssl.cnf. On Windows it looks in a folder that does not exist,
+    # or follows a variable another stack left behind. Hand it its own file.
+    $conf = Join-Path $Dir.bin 'php\extras\ssl\openssl.cnf'
+    if (Test-Path $conf) { $env:OPENSSL_CONF = $conf }
+}
+
 function Start-Apache {
     $exe = $ServiceDefs.apache.Exe
     $conf = Join-Path $Dir.etc 'httpd.conf'
     # PHP extensions (curl, intl, ...) need the DLLs in the PHP folder.
     $phpDir = Join-Path $Dir.bin 'php'
     if (($env:PATH -split ';') -notcontains $phpDir) { $env:PATH = "$phpDir;$env:PATH" }
+    Set-PhpOpenSslConf
 
     $check = Invoke-Native $exe @('-t', '-f', $conf)
     if ($check.Code -ne 0) { throw "Apache rejected its configuration:`n$($check.Output)" }
@@ -1270,6 +1279,7 @@ function Invoke-Main($arguments) {
             $exe = Join-Path $Dir.bin 'php\php.exe'
             if (-not (Test-Path $exe)) { throw 'PHP is not installed. Run: dp install' }
             Write-Configs
+            Set-PhpOpenSslConf
             & $exe -c (Join-Path $Dir.etc 'php.ini') @rest
             exit $LASTEXITCODE
         }
