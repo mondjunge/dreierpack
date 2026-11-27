@@ -646,8 +646,11 @@ function Get-SslCertificate($path) {
 }
 
 function Remove-SslScratch {
-    foreach ($file in @(Get-ChildItem $Dir.tmp -Filter 'ssl-*' -File -ErrorAction SilentlyContinue)) {
-        Remove-Item $file.FullName -Force
+    # Keys and requests are made in tmp\ and moved from there. tmp\ is also
+    # PHP's folder for sessions and uploads, so exactly our files and no pattern.
+    foreach ($name in 'ssl-ca.key', 'ssl-ca.crt', 'ssl-server.key', 'ssl-server.csr', 'ssl-server.crt') {
+        $file = Join-Path $Dir.tmp $name
+        if (Test-Path $file) { Remove-Item $file -Force }
     }
 }
 
@@ -801,6 +804,8 @@ function Invoke-Ssl($arguments) {
 
     if ($arguments -contains 'remove') {
         if (-not (Test-Path $Ssl.Dir)) { Step 'https: was not set up'; return }
+        # Apache first: it must not look for files that are about to go.
+        if ($restart) { Invoke-Stop @('apache') $true }
         if (Test-Path $Ssl.CaCert) { Remove-SslTrust }
         Remove-Item $Ssl.Dir -Recurse -Force
         Step 'https: removed the certificates - HTTPS is off'
