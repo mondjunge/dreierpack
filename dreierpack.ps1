@@ -20,6 +20,11 @@ foreach ($n in 'bin', 'data', 'etc', 'logs', 'tmp', 'cache', 'backups', 'templat
     $Dir[$n] = Join-Path $Root $n
 }
 
+# HTTPS: the certificate authority and the certificate it signs ("dp ssl").
+$Ssl = @{ Dir = (Join-Path $Dir.data 'ssl') }
+$sslFiles = @{ CaKey = 'ca.key'; CaCert = 'ca.crt'; Key = 'server.key'; Cert = 'server.crt'; Names = 'server.names' }
+foreach ($n in $sslFiles.Keys) { $Ssl[$n] = Join-Path $Ssl.Dir $sslFiles[$n] }
+
 # What gets downloaded. Marker = a file that identifies the program folder
 # inside the archive; Service = the service that has to stop while it is swapped.
 $Components = [ordered]@{
@@ -523,6 +528,295 @@ function Write-Configs {
         }
         Write-Text (Join-Path $Dir.etc 'httpd.conf') (Expand-Template 'httpd.conf' $vars)
     }
+}
+
+# ---------------------------------------------------------------------------
+# HTTPS ("dp ssl")
+#
+# A certificate authority of our own signs a certificate for the names and
+# addresses of this machine. Browsers accept it once they trust the authority:
+# Windows after "dp ssl", a phone after installing ca.crt. Everything is in
+# data\ssl, and HTTPS is on exactly when the authority exists there.
+# ---------------------------------------------------------------------------
+
+function Test-Https { (Test-Path $Ssl.CaCert) -and (Test-Path $Ssl.CaKey) }
+
+function Get-HostName { [Net.Dns]::GetHostName().ToLower() }
+
+function Get-LanInfo {
+    # Addresses other devices can reach, and the DNS suffixes the network adds
+    # to the host name. Only adapters with a gateway count: that leaves out
+    # the virtual switches of WSL and Hyper-V.
+    $addresses = @()
+    $suffixes = @()
+    try {
+        $domain = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().DomainName
+        if ($domain) { $suffixes += $domain.ToLower() }
+        foreach ($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            if ($nic.OperationalStatus -ne 'Up' -or $nic.NetworkInterfaceType -eq 'Loopback') { continue }
+            $props = $nic.GetIPProperties()
+            if (-not $props.GatewayAddresses.Count) { continue }
+            if ($props.DnsSuffix) { $suffixes += $props.DnsSuffix.ToLower() }
+            foreach ($unicast in $props.UnicastAddresses) {
+                if ($unicast.Address.AddressFamily -eq 'InterNetwork') { $addresses += $unicast.Address.ToString() }
+            }
+        }
+    }
+    catch { }
+    @{ Addresses = @($addresses | Select-Object -Unique); Suffixes = @($suffixes | Select-Object -Unique) }
+}
+
+function Get-SslNames {
+    # What the certificate is valid for, as OpenSSL writes it: DNS:name, IP:address.
+    $hostName = Get-HostName
+    $lan = Get-LanInfo
+    $names = @('DNS:localhost', 'IP:127.0.0.1', 'IP:::1', "DNS:$hostName", "DNS:$hostName.local")
+    foreach ($suffix in $lan.Suffixes) { $names += "DNS:$hostName.$suffix" }
+    foreach ($address in $lan.Addresses) { $names += "IP:$address" }
+    foreach ($entry in @($Cfg.SslNames | Where-Object { $null -ne $_ })) {
+        $entry = [string]$entry
+        $ip = $null
+        $isIp = ($entry -match '^\d+\.\d+\.\d+\.\d+$' -or $entry.Contains(':')) -and [Net.IPAddress]::TryParse($entry, [ref]$ip)
+        # The entry ends up in a config file for OpenSSL, so nothing but names and addresses.
+        if ($entry -notmatch '^[A-Za-z0-9._*:-]+$' -or ($entry.Contains(':') -and -not $isIp)) {
+            throw "SslNames: '$entry' is not a host name or an address."
+        }
+        if ($isIp) { $names += "IP:$entry" } else { $names += "DNS:$($entry.ToLower())" }
+    }
+    # Ordinal order: the same list in Windows PowerShell and PowerShell 7.
+    $names = [string[]]@($names | Where-Object { $_ -match '^(DNS|IP):[A-Za-z0-9._*:-]+$' } | Select-Object -Unique)
+    [Array]::Sort($names, [StringComparer]::Ordinal)
+    $names
+}
+
+function Get-OpenSslExe {
+    $exe = Join-Path $Dir.bin 'apache\bin\openssl.exe'
+    if (-not (Test-Path $exe)) { throw 'Apache is not installed. Run: dp install' }
+    $exe
+}
+
+function Invoke-OpenSsl([string[]]$arguments) {
+    # The openssl.exe that comes with Apache, with the config file we wrote for
+    # it - the machine's own OPENSSL_CONF may point at a file that is gone.
+    $exe = Get-OpenSslExe
+    $keep = $env:OPENSSL_CONF
+    $env:OPENSSL_CONF = Join-Path $Dir.tmp 'openssl.cnf'
+    try { $result = Invoke-Native $exe $arguments }
+    finally { $env:OPENSSL_CONF = $keep }
+    if ($result.Code -ne 0) { throw "openssl failed:`n$($result.Output)" }
+}
+
+function Write-OpenSslConf($names) {
+    New-Item -ItemType Directory -Force $Dir.tmp | Out-Null
+    $conf = @"
+[req]
+distinguished_name = dn
+prompt = no
+
+[dn]
+CN = dreierpack
+
+[v3_ca]
+basicConstraints = critical, CA:TRUE, pathlen:0
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+
+[v3_server]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = serverAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+subjectAltName = $(@($names) -join ', ')
+"@
+    $file = Join-Path $Dir.tmp 'openssl.cnf'
+    Write-Text $file $conf
+    $file
+}
+
+function Get-SslCertificate($path) {
+    New-Object Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList $path
+}
+
+function Remove-SslScratch {
+    foreach ($file in @(Get-ChildItem $Dir.tmp -Filter 'ssl-*' -File -ErrorAction SilentlyContinue)) {
+        Remove-Item $file.FullName -Force
+    }
+}
+
+function New-SslAuthority {
+    # The key that signs everything else. It never leaves data\ssl.
+    $conf = Write-OpenSslConf @('DNS:localhost')
+    $key = Join-Path $Dir.tmp 'ssl-ca.key'
+    $cert = Join-Path $Dir.tmp 'ssl-ca.crt'
+    try {
+        Invoke-OpenSsl @(
+            'req', '-x509', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-noenc',
+            '-sha256', '-days', '3650', '-subj', "/CN=dreierpack local CA ($(Get-HostName))",
+            '-config', $conf, '-extensions', 'v3_ca', '-keyout', $key, '-out', $cert
+        )
+        New-Item -ItemType Directory -Force $Ssl.Dir | Out-Null
+        Move-Item $key $Ssl.CaKey -Force
+        Move-Item $cert $Ssl.CaCert -Force
+    }
+    finally { Remove-SslScratch }
+}
+
+function Update-SslCertificate($force) {
+    # Issues the server certificate when there is none, when the names or
+    # addresses of this machine changed, or when it is about to expire.
+    # Returns whether it did. The authority stays as it is, so no device has
+    # to trust anything again.
+    $names = Get-SslNames
+    $due = $force -or -not ((Test-Path $Ssl.Cert) -and (Test-Path $Ssl.Key) -and (Test-Path $Ssl.Names))
+    if (-not $due) {
+        try {
+            $stored = ([IO.File]::ReadAllText($Ssl.Names) -replace "`r", '').Trim()
+            $due = $stored -ne ($names -join "`n") -or (Get-SslCertificate $Ssl.Cert).NotAfter -lt (Get-Date).AddDays(30)
+        }
+        catch { $due = $true }
+    }
+    if ((Get-SslCertificate $Ssl.CaCert).NotAfter -lt (Get-Date).AddDays(30)) {
+        Warn 'https: the certificate authority expires soon - run "dp ssl remove" and "dp ssl", then install it on your devices again'
+    }
+    if (-not $due) { return $false }
+
+    $conf = Write-OpenSslConf $names
+    $key = Join-Path $Dir.tmp 'ssl-server.key'
+    $request = Join-Path $Dir.tmp 'ssl-server.csr'
+    $cert = Join-Path $Dir.tmp 'ssl-server.crt'
+    # A random, positive serial number: browsers reject two certificates of one
+    # authority that share a number.
+    $bytes = New-Object byte[] 8
+    $random = [Security.Cryptography.RandomNumberGenerator]::Create()
+    $random.GetBytes($bytes)
+    $random.Dispose()
+    $bytes[0] = $bytes[0] -band 0x7F
+    $serial = '0x' + (@($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
+    try {
+        Invoke-OpenSsl @(
+            'req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-noenc',
+            '-subj', "/CN=$(Get-HostName)", '-config', $conf, '-keyout', $key, '-out', $request
+        )
+        Invoke-OpenSsl @(
+            'x509', '-req', '-in', $request, '-CA', $Ssl.CaCert, '-CAkey', $Ssl.CaKey, '-set_serial', $serial,
+            '-days', '397', '-sha256', '-extfile', $conf, '-extensions', 'v3_server', '-out', $cert
+        )
+        # Only a certificate that checks out replaces the one in use.
+        Invoke-OpenSsl @('verify', '-CAfile', $Ssl.CaCert, $cert)
+        Move-Item $key $Ssl.Key -Force
+        Move-Item $cert $Ssl.Cert -Force
+        Write-Text $Ssl.Names ($names -join "`n")
+    }
+    finally { Remove-SslScratch }
+    $true
+}
+
+function Test-SslTrusted {
+    if (-not (Test-Path $Ssl.CaCert)) { return $false }
+    $thumbprint = (Get-SslCertificate $Ssl.CaCert).Thumbprint
+    (Test-Path "Cert:\CurrentUser\Root\$thumbprint") -or (Test-Path "Cert:\LocalMachine\Root\$thumbprint")
+}
+
+function Edit-RootStore($action) {
+    # Adds the authority to, or removes it from, the trusted roots of the
+    # current user. Windows asks the user to confirm either; "No" is not an error.
+    $store = New-Object Security.Cryptography.X509Certificates.X509Store('Root', 'CurrentUser')
+    try {
+        $store.Open('ReadWrite')
+        $ca = Get-SslCertificate $Ssl.CaCert
+        if ($action -eq 'add') { $store.Add($ca) } else { $store.Remove($ca) }
+        $true
+    }
+    catch { $false }
+    finally { $store.Close() }
+}
+
+function Add-SslTrust {
+    if (Test-SslTrusted) { return $true }
+    Step 'https: Windows asks whether to trust the certificate authority - choose "Yes"'
+    [void](Edit-RootStore 'add')
+    Test-SslTrusted
+}
+
+function Remove-SslTrust {
+    $thumbprint = (Get-SslCertificate $Ssl.CaCert).Thumbprint
+    if (-not (Test-Path "Cert:\CurrentUser\Root\$thumbprint")) { return }
+    Step 'https: Windows asks whether to remove the certificate authority - choose "Yes"'
+    [void](Edit-RootStore 'remove')
+    if (Test-Path "Cert:\CurrentUser\Root\$thumbprint") {
+        Warn 'https: the certificate authority is still trusted by Windows. Remove it in certmgr.msc under "Trusted Root Certification Authorities".'
+    }
+}
+
+function Get-HttpsUrl($hostName) {
+    if (-not $hostName) { $hostName = 'localhost' }
+    $https = "https://$hostName"
+    if ($Cfg.Ports.Https -ne 443) { $https += ":$($Cfg.Ports.Https)" }
+    $https
+}
+
+function Show-SslSummary {
+    $lan = Get-LanInfo
+    $hostName = Get-HostName
+    Write-Host ''
+    foreach ($name in @('localhost', $hostName) + $lan.Addresses) {
+        Write-Host ('  ' + (Paint (Get-HttpsUrl $name) 'apache'))
+    }
+    Write-Host ''
+    if (Test-SslTrusted) { Write-Host ('  ' + (Paint 'Windows trusts the CA.' 'ok')) }
+    else { Write-Host ('  ' + (Paint 'Windows does not trust the CA yet - run: dp ssl' 'warn')) }
+    if (-not (Get-Procs 'apache').Count) { Write-Host ('  ' + (Paint 'Apache is not running - start it with: dp start' 'dim')) }
+
+    Write-Host ''
+    if (-not $Cfg.Lan) {
+        Write-Host ('  ' + (Paint 'Lan = $false: other devices cannot connect. Set Lan = $true in config.local.psd1.' 'dim'))
+        Write-Host ''
+        return
+    }
+    $source = $hostName
+    if ($lan.Addresses.Count) { $source = $lan.Addresses[0] }
+    if ($Cfg.Ports.Http -ne 80) { $source += ":$($Cfg.Ports.Http)" }
+    Write-Host '  A phone or another machine has to install the CA once. Open there:'
+    Write-Host ('    ' + (Paint "http://$source/dreierpack-ca.crt" 'apache'))
+    Write-Host (Paint '    Android: Settings, search for "CA certificate", install the downloaded file' 'dim')
+    Write-Host (Paint '    iOS:     install the profile in Settings, then switch it on under' 'dim')
+    Write-Host (Paint '             General > About > Certificate Trust Settings' 'dim')
+    Write-Host ''
+}
+
+function Invoke-Ssl($arguments) {
+    $arguments = @($arguments)
+    if ($arguments.Count -gt 1 -or ($arguments.Count -eq 1 -and $arguments[0] -notin '--no-trust', 'remove')) {
+        throw 'Usage: dp ssl [--no-trust | remove]'
+    }
+    $restart = [bool](Get-Procs 'apache').Count
+
+    if ($arguments -contains 'remove') {
+        if (-not (Test-Path $Ssl.Dir)) { Step 'https: was not set up'; return }
+        if (Test-Path $Ssl.CaCert) { Remove-SslTrust }
+        Remove-Item $Ssl.Dir -Recurse -Force
+        Step 'https: removed the certificates - HTTPS is off'
+    }
+    else {
+        # Both can fail, and should do so before anything is created.
+        [void](Get-OpenSslExe)
+        [void](Get-SslNames)
+        $new = -not (Test-Https)
+        if ($new) {
+            New-SslAuthority
+            Step 'https: created the certificate authority'
+        }
+        if (Update-SslCertificate $new) { Step 'https: created the certificate' }
+        if ($arguments -notcontains '--no-trust') { [void](Add-SslTrust) }
+    }
+
+    if ($restart) {
+        Invoke-Stop @('apache') $true
+        Invoke-Start @('apache')
+        Clear-Progress
+    }
+    if (Test-Https) { Show-SslSummary }
 }
 
 # ---------------------------------------------------------------------------
@@ -1275,6 +1569,7 @@ function Invoke-Main($arguments) {
         }
         'update' { Invoke-Update ($rest -contains '--check') }
         'logs' { Show-Logs $rest }
+        'ssl' { Invoke-Ssl $rest }
         'php' {
             $exe = Join-Path $Dir.bin 'php\php.exe'
             if (-not (Test-Path $exe)) { throw 'PHP is not installed. Run: dp install' }

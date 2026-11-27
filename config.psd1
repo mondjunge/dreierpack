@@ -37,6 +37,11 @@
         'negotiation', 'rewrite', 'setenvif'
     )
 
+    # HTTPS ("dp ssl"): the certificate covers localhost, this machine's name
+    # and its network addresses. More names or addresses go here, for example
+    # @('shop.test', '*.shop.test').
+    SslNames = @()
+
     # --- PHP ----------------------------------------------------------------
     # Extensions to enable (php_<name>.dll). Order matters: mbstring before exif.
     PhpExtensions = @(
