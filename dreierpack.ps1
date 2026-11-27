@@ -1164,10 +1164,17 @@ function Get-HttpUrl {
     $http
 }
 
+function Get-WebUrl {
+    # The address to open in a browser: HTTPS once it is set up.
+    if (Test-Https) { Get-HttpsUrl } else { Get-HttpUrl }
+}
+
 function Show-Status {
     $http = Get-HttpUrl
+    $web = $http
+    if (Test-Https) { $web += '  ' + (Get-HttpsUrl) }
     $info = @{
-        apache  = $http
+        apache  = $web
         php     = 'Apache module; CLI: dp php'
         mariadb = "127.0.0.1:$($Cfg.Ports.MariaDb)  user root, no password"
         mailpit = "http://localhost:$($Cfg.Ports.MailUi)  SMTP 127.0.0.1:$($Cfg.Ports.Smtp)"
@@ -1245,6 +1252,12 @@ function Show-Panel($http) {
         @{ Label = 'mail'; Service = 'mailpit'; Needs = 'mailpit'; Url = "http://localhost:$($Cfg.Ports.MailUi)"; Note = "SMTP 127.0.0.1:$($Cfg.Ports.Smtp)" }
         @{ Label = 'database'; Service = 'mariadb'; Needs = 'mariadb'; Url = "127.0.0.1:$($Cfg.Ports.MariaDb)"; Note = 'root, no password' }
     )
+    if (Test-Https) {
+        $note = 'CA not trusted'
+        if (Test-SslTrusted) { $note = 'CA trusted' }
+        $https = @{ Label = 'https'; Service = 'apache'; Needs = 'apache'; Url = (Get-HttpsUrl); Note = $note }
+        $rows = @($rows[0], $https) + $rows[1..($rows.Count - 1)]
+    }
     foreach ($row in $rows) {
         if (-not (Get-InstalledVersion $row.Needs)) { continue }
         if ($row.Needs -eq 'phpmyadmin' -and -not $Cfg.PhpMyAdmin) { continue }
@@ -1350,8 +1363,8 @@ function Invoke-DashboardKey($char) {
         }
         { $_ -in 'w', 'p', 'm' } {
             $target = @{
-                w = @('apache', (Get-HttpUrl))
-                p = @('apache', ((Get-HttpUrl) + '/phpmyadmin'))
+                w = @('apache', (Get-WebUrl))
+                p = @('apache', ((Get-WebUrl) + '/phpmyadmin'))
                 m = @('mailpit', "http://localhost:$($Cfg.Ports.MailUi)")
             }[$char]
             if ((Get-Procs $target[0]).Count) { Start-Process $target[1] }
@@ -1516,6 +1529,7 @@ function Show-Help {
   dp update  [--check]       update to the newest versions
   dp install                 download only, start nothing
   dp logs <name> [-f]        apache | access | php | mariadb | mailpit
+  dp ssl     [remove]        HTTPS with a certificate of your own (or off again)
   dp php ...                 PHP command line with the same php.ini
   dp mysql ...               MariaDB client, logged in as root
 
@@ -1524,6 +1538,7 @@ function Show-Help {
 
   Services: apache, mariadb, mailpit.
   phpMyAdmin: http://localhost/phpmyadmin (root, no login).
+  HTTPS: "dp ssl" sets it up - https://localhost, and the same for phones.
   Settings: config.psd1 shows what can be changed - put your changes into
             config.local.psd1.
 

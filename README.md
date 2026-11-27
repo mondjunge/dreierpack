@@ -38,6 +38,7 @@ which most machines already have; dreierpack tells you if it is missing.
 | `dp update [--check]` | Update to the newest versions (`--check` only looks) |
 | `dp install` | Download without starting anything |
 | `dp logs <name> [-f]` | Show a log: `apache`, `access`, `php`, `mariadb`, `mailpit` |
+| `dp ssl [remove]` | Switch on [HTTPS](#https) with a certificate of your own, or off again |
 | `dp php ...` | PHP command line, using the same `php.ini` as the web server |
 | `dp mysql ...` | MariaDB client, logged in as `root` |
 
@@ -83,7 +84,8 @@ Then run `dp restart`. Your file is ignored by git, so pulling a new dreierpack
 version never touches your settings.
 
 You can set versions, ports, the document root, the Apache modules, the PHP
-extensions, any `php.ini` value and whether phpMyAdmin is included. For everything else, edit the files in
+extensions, any `php.ini` value, more names for the HTTPS certificate and
+whether phpMyAdmin is included. For everything else, edit the files in
 `templates\` — the real config files in `etc\` are regenerated from them on
 every start.
 
@@ -108,6 +110,65 @@ change the config and run `dp update`. When MariaDB changes its line, your data
 directory is copied to `backups\` first. MariaDB cannot go back to an older
 line with existing data.
 
+## HTTPS
+
+```
+> dp ssl
+```
+
+That is all it takes for <https://localhost>. `dp ssl` creates a certificate
+authority (CA) of your own, lets it sign a certificate for `localhost`, your
+machine's name and its network addresses, and tells Apache to use it. Plain
+HTTP keeps working next to it.
+
+Windows asks once whether to trust the new CA. Say yes, and Chrome and Edge on
+this machine show the lock without a warning. Firefox keeps a list of its own:
+if it still warns, import `data\ssl\ca.crt` in its certificate settings. No
+administrator rights, and nothing to download - the certificates are made with
+the `openssl.exe` that comes with Apache.
+
+### Phones and other machines
+
+A browser only allows service workers, web push, the camera and the like on a
+page it considers secure. `http://localhost` counts, `http://192.168.1.20` does
+not - which is where HTTPS becomes useful beyond the lock. Set `Lan = $true`,
+and install the CA once on each device. `dp ssl` prints the address to open
+there:
+
+```
+http://<address of your machine>/dreierpack-ca.crt
+```
+
+- **Android:** download it, then open Settings, search for "CA certificate"
+  and install the file. Chrome accepts it; Firefox only with "Use third party
+  CA certificates" switched on in its secret settings.
+- **iOS:** open the address in Safari and allow the profile, install it in
+  Settings, then switch it on under General > About > Certificate Trust
+  Settings. iOS delivers web push only to pages added to the Home Screen.
+
+After that `https://<address of your machine>` works there. Whether a device
+also finds your machine by name depends on your router; the certificate covers
+the name, `<name>.local` and the name with your network's suffix.
+
+### Details
+
+- **It keeps itself valid.** When your machine gets another address or name,
+  or the certificate is about to expire, the next `dp start` or `dp restart`
+  issues a new one. The CA stays the same, so no device has to install
+  anything again.
+- **More names:** list them in `SslNames`, for example
+  `SslNames = @('shop.test', '*.shop.test')`.
+- **Another port:** `Ports = @{ Https = 8443 }`. The port is only opened once
+  `dp ssl` has run.
+- **`dp ssl --no-trust`** does the same but leaves the Windows certificate
+  store alone.
+- **`dp ssl remove`** takes the CA out of Windows, deletes the certificates
+  and switches HTTPS off.
+- **Keep `data\ssl\ca.key` to yourself.** Whoever has that file can create
+  certificates your devices accept for any website. It never leaves that
+  folder and is ignored by git. If it got out, run `dp ssl remove` and delete
+  the CA on your devices.
+
 ## Good to know
 
 - **Database:** user `root`, no password, host `127.0.0.1`. The server only
@@ -126,6 +187,10 @@ line with existing data.
 - **HTTPS from PHP:** curl and `file_get_contents()` verify certificates
   against Mozilla's CA list plus the Windows certificate store, so company
   proxies and local CAs such as mkcert work.
+- **Keys in PHP:** `openssl_pkey_new()` works in Apache and in `dp php`, so
+  creating key pairs (VAPID keys for web push, for example) needs no setup.
+  A tool that calls `bin\php\php.exe` directly has to set the environment
+  variable `OPENSSL_CONF` to `bin\php\extras\ssl\openssl.cnf` for that.
 - **Network:** everything listens on localhost only. Set `Lan = $true` to open
   the web server and the database to your network.
 - **Port in use:** if another program (IIS, XAMPP, Laragon, Skype ...) holds a
@@ -136,7 +201,7 @@ line with existing data.
 | Folder | Content |
 | --- | --- |
 | `www\` | Your projects (the default document root) |
-| `data\` | Databases and stored mails — **back this up** |
+| `data\` | Databases, stored mails and the HTTPS certificates — **back this up** |
 | `bin\` | The downloaded programs; safe to delete, `dp install` restores it |
 | `etc\` | Generated config files |
 | `logs\` | Log files |
