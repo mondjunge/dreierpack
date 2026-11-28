@@ -15,6 +15,9 @@
 # Your settings
 /config.local.psd1
 
+# Design notes and plans from development sessions
+/docs/superpowers/
+
 # Your projects - only the welcome page belongs to the repository
 /www/*
 !/www/index.php
